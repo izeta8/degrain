@@ -1,0 +1,29 @@
+[package]
+name = "degrain"
+version = "0.1.0"
+edition = "2021"
+description = "Quita el grano de las fotos sin IA y sin inventar detalle"
+
+[lib]
+name = "degrain"
+path = "src/lib.rs"
+
+[[bin]]
+name = "degrain"
+path = "src/main.rs"
+
+[dependencies]
+rawloader = "0.37"
+rayon = "1"
+zune-jpeg = "0.4"
+jpeg-encoder = "0.6"
+flate2 = "1"
+eframe = { version = "0.31", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
+rfd = "0.15"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+panic = "unwind"
+strip = true
