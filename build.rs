@@ -1,5 +1,5 @@
 //! En Windows mete el icono y la version dentro del .exe.
-use std::{env, fs, path::Path, process::Command};
+use std::{env, fs, path::Path};
 
 include!("src/icon.rs");
 
@@ -11,11 +11,12 @@ fn main() {
     }
     let out = env::var("OUT_DIR").unwrap();
     let out = Path::new(&out);
-    fs::write(out.join("icon.ico"), ico()).unwrap();
+    fs::write(out.join("icon.ico"), icon_file()).unwrap();
     let v = env::var("CARGO_PKG_VERSION").unwrap();
     let n = v.replace('.', ",") + ",0";
+    let ico = out.join("icon.ico").display().to_string().replace('\\', "/");
     let rc = format!(
-        r#"1 ICON "icon.ico"
+        r#"1 ICON "{ico}"
 1 VERSIONINFO
 FILEVERSION {n}
 PRODUCTVERSION {n}
@@ -37,17 +38,12 @@ END
 "#
     );
     fs::write(out.join("app.rc"), rc).unwrap();
-    let ok = Command::new("x86_64-w64-mingw32-windres")
-        .current_dir(out)
-        .args(["app.rc", "-O", "coff", "-o", "app.o"])
-        .status()
-        .is_ok_and(|s| s.success());
-    assert!(ok, "windres ha fallado");
-    println!("cargo:rustc-link-arg-bins={}", out.join("app.o").display());
+    // rc.exe en Windows y windres en Docker: se usa el que haya.
+    embed_resource::compile(out.join("app.rc"), embed_resource::NONE).manifest_optional().unwrap();
 }
 
 /// Un .ico con una sola imagen BGRA sin comprimir.
-fn ico() -> Vec<u8> {
+fn icon_file() -> Vec<u8> {
     let (px, n) = icon();
     let row = |y: u32| &px[(y * n * 4) as usize..((y + 1) * n * 4) as usize];
     let mask = n.div_ceil(32) * 4 * n;

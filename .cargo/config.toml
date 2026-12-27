@@ -1,3 +1,7 @@
 # AVX2 + FMA: presente en todo procesador compatible con Windows 11.
 [target.'cfg(target_arch = "x86_64")']
 rustflags = ["-C", "target-cpu=x86-64-v3"]
+
+# Sin depender de Visual C++ instalado en el equipo.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
