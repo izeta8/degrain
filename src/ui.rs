@@ -1,6 +1,10 @@
 //! La ventana: visor antes/después, ajustes, tira de fotos y exportación.
+#[path = "grid.rs"]
+mod grid;
+
 use crate::work::{export_all, scan, Job, Msg, Out, Request, Thumbs, Viewer, TILE};
 use eframe::egui::{self, *};
+use degrain::cull;
 use degrain::engine::{tiles, Params, Rect as TileRect};
 use degrain::export::Format;
 use degrain::load::is_raw;
@@ -102,6 +106,9 @@ pub struct App {
     out_dir: Option<PathBuf>,
     reveal: bool,
     frame: u64,
+    /// Seleccionar buenas y malas, o quitar grano.
+    culling: bool,
+    cull: grid::Cull,
 }
 
 fn font(size: f32) -> FontId {
@@ -291,6 +298,8 @@ impl App {
             rx,
             thumbs: Thumbs::new(out.clone()),
             viewer: Viewer::new(out.clone()),
+            cull: grid::Cull::new(out.clone()),
+            culling: true,
             out,
             open: None,
             open_error: None,
@@ -313,7 +322,7 @@ impl App {
         };
         a.load_settings();
         if !args.is_empty() {
-            scan(args, a.out.clone());
+            a.dropped(args);
         }
         a
     }
@@ -330,6 +339,7 @@ impl App {
                 ("sombras", Some(n)) => p.shadows = n,
                 ("puntos", Some(n)) => p.hot = n > 0.0,
                 ("formato", _) => self.format = match v { "tiff" => Format::Tiff, "jpeg" => Format::Jpeg, _ => Format::Dng },
+                ("miniaturas", _) => self.cull.set_tile(v),
                 ("carpeta", _) if Path::new(v).is_dir() => self.dest = Some(v.into()),
                 _ => {}
             }
@@ -344,6 +354,7 @@ impl App {
         if let Some(d) = self.dest.as_ref().and_then(|d| d.to_str()) {
             t += &format!("carpeta={d}\n");
         }
+        t += &format!("miniaturas={:.0}\n", self.cull.tile);
         let _ = f.parent().map(std::fs::create_dir_all);
         let _ = std::fs::write(f, t);
     }
@@ -381,7 +392,9 @@ impl App {
     }
 
     fn dest_for(&self, p: &Path) -> PathBuf {
-        self.dest.clone().unwrap_or_else(|| p.parent().unwrap_or(Path::new(".")).join("limpias"))
+        // Las ya separadas van juntas a onak/limpias, no a una carpeta dentro de RAW y otra en JPEG.
+        let near = cull::sorted_dir(p).or(p.parent()).unwrap_or(Path::new("."));
+        self.dest.clone().unwrap_or_else(|| near.join(cull::CLEAN))
     }
 
     fn messages(&mut self, ctx: &Context) {
@@ -465,6 +478,8 @@ impl App {
                         i.status = r.map_or_else(Status::Error, |_| Status::Done);
                     }
                 }
+                Msg::Picked(d) => self.open_cull(d),
+                Msg::Folder(..) | Msg::Cell(..) | Msg::Big(..) | Msg::Split(..) | Msg::Undone(..) => self.cull_message(ctx, m),
                 Msg::ExportEnd { cancelled } => {
                     for i in &mut self.items {
                         if matches!(i.status, Status::Doing(_)) {
@@ -518,6 +533,9 @@ impl App {
     }
 
     fn keys(&mut self, ctx: &Context) {
+        if self.culling {
+            return self.cull_keys(ctx);
+        }
         let k = |k: Key_| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
         if let Some(s) = self.sel {
             if k(Key_::ArrowRight) && s + 1 < self.items.len() {
@@ -544,17 +562,40 @@ impl App {
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key_::Num0)) {
             self.zoom = Zoom::Fit;
         }
+        self.drops(ctx);
+    }
+
+    fn drops(&mut self, ctx: &Context) {
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         if !dropped.is_empty() {
-            scan(dropped, self.out.clone());
+            self.dropped(dropped);
+        }
+    }
+
+    /// Una carpeta sola se abre para seleccionar; lo demás va a quitar grano.
+    fn dropped(&mut self, v: Vec<PathBuf>) {
+        if self.culling && v.len() == 1 && v[0].is_dir() {
+            self.open_cull(v[0].clone());
+        } else {
+            self.set_culling(false);
+            scan(v, self.out.clone());
         }
     }
 
     fn header(&mut self, ui: &mut Ui) {
         ui.horizontal_centered(|ui| {
             ui.label(RichText::new("Degrain").font(bold(15.0)).color(Color32::WHITE));
+            ui.add_space(12.0);
+            ui.allocate_ui(vec2(230.0, 34.0), |ui| {
+                if let Some(i) = segmented(ui, &["Seleccionar", "Quitar grano"], Some(!self.culling as usize)) {
+                    self.set_culling(i == 0);
+                }
+            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
+                if self.culling {
+                    return self.cull_header(ui);
+                }
                 if button(ui, vec2(116.0, 28.0), "Añadir carpeta", false, true).clicked() {
                     self.pick(true);
                 }
@@ -825,7 +866,9 @@ impl App {
         let scale = |z: Zoom| if let Zoom::Scale(s) = z { s } else { fit };
         let resp = ui.interact(area, Id::new("visor"), Sense::click_and_drag());
         let mut k = scale(self.zoom) / ppp;
-        let split_x = area.left() + area.width() * self.split;
+        // La barra se coge donde se ve: nunca más allá de los bordes de la foto.
+        let (left, right) = photo_span(area, self.center.x, size.x, k);
+        let split_x = (area.left() + area.width() * self.split).clamp(left, right);
         let near = |q: Pos2| (q.x - split_x).abs() < 9.0;
         if resp.drag_started() {
             self.drag_split = ctx.input(|i| i.pointer.press_origin()).is_some_and(near);
@@ -833,7 +876,7 @@ impl App {
         if resp.dragged() {
             if self.drag_split {
                 if let Some(q) = resp.interact_pointer_pos() {
-                    self.split = ((q.x - area.left()) / area.width()).clamp(0.0, 1.0);
+                    self.split = ((q.x.clamp(left, right) - area.left()) / area.width()).clamp(0.0, 1.0);
                 }
             } else {
                 self.center -= resp.drag_delta() / k;
@@ -945,6 +988,20 @@ impl eframe::App for App {
         self.keys(ctx);
         let fill = |c: Color32, x: i8, y: i8| Frame::new().fill(c).inner_margin(Margin::symmetric(x, y));
         TopBottomPanel::top("cabecera").exact_height(46.0).show_separator_line(false).frame(fill(BAR, 16, 0)).show(ctx, |ui| self.header(ui));
+        if self.culling {
+            self.cull_update(ctx);
+        } else {
+            self.clean_update(ctx);
+        }
+        self.cull_dialogs(ctx);
+        let p = ctx.layer_painter(LayerId::background());
+        p.hline(ctx.screen_rect().x_range(), 46.0, Stroke::new(1.0_f32, LINE));
+    }
+}
+
+impl App {
+    fn clean_update(&mut self, ctx: &Context) {
+        let fill = |c: Color32, x: i8, y: i8| Frame::new().fill(c).inner_margin(Margin::symmetric(x, y));
         SidePanel::right("ajustes").exact_width(280.0).resizable(false).show_separator_line(false).frame(fill(BAR, 0, 0)).show(ctx, |ui| {
             TopBottomPanel::bottom("exportar").show_separator_line(false).frame(fill(BAR, 18, 16)).show_inside(ui, |ui| self.footer(ui));
             CentralPanel::default().frame(fill(BAR, 0, 0)).show_inside(ui, |ui| {
@@ -959,27 +1016,39 @@ impl eframe::App for App {
         TopBottomPanel::bottom("zoom").exact_height(38.0).show_separator_line(false).frame(fill(DARK, 0, 0)).show(ctx, |ui| self.zoom_row(ui));
         CentralPanel::default().frame(fill(DARK, 0, 0)).show(ctx, |ui| {
             self.view(ui);
-            if let Some((t, at)) = &self.notice {
-                if at.elapsed() < Duration::from_secs(6) {
-                    pill(ui.painter(), ui.max_rect().center_bottom() - vec2(0.0, 22.0), Align2::CENTER_BOTTOM, t, 13.5);
-                    ctx.request_repaint_after(Duration::from_millis(500));
-                } else {
-                    self.notice = None;
-                }
-            }
-            if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
-                ui.painter().rect_stroke(ui.max_rect().shrink(6.0), 6, Stroke::new(3.0_f32, AMBER), StrokeKind::Inside);
-            }
+            self.overlay(ui);
         });
-        let p = ctx.layer_painter(LayerId::background());
-        p.hline(ctx.screen_rect().x_range(), 46.0, Stroke::new(1.0_f32, LINE));
+    }
+
+    /// Avisos y marco al arrastrar archivos encima.
+    fn overlay(&mut self, ui: &Ui) {
+        let ctx = ui.ctx();
+        if let Some((t, at)) = &self.notice {
+            if at.elapsed() < Duration::from_secs(6) {
+                pill(ui.painter(), ui.max_rect().center_bottom() - vec2(0.0, 22.0), Align2::CENTER_BOTTOM, t, 13.5);
+                ctx.request_repaint_after(Duration::from_millis(500));
+            } else {
+                self.notice = None;
+            }
+        }
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            ui.painter().rect_stroke(ui.max_rect().shrink(6.0), 6, Stroke::new(3.0_f32, AMBER), StrokeKind::Inside);
+        }
     }
 }
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.save_marks(true);
         self.save_settings();
     }
+}
+
+/// Bordes izquierdo y derecho de la parte de la foto que se ve en `area`.
+fn photo_span(area: Rect, center: f32, width: f32, k: f32) -> (f32, f32) {
+    let left = area.center().x - center * k;
+    let l = left.clamp(area.left(), area.right());
+    (l, (left + width * k).clamp(l, area.right()))
 }
 
 #[cfg(test)]
@@ -993,5 +1062,14 @@ mod tests {
         assert_eq!(at(3), vec2(30.0, 20.0));
         assert_eq!(at(6), vec2(20.0, 0.0));
         assert_eq!(at(8), vec2(0.0, 30.0));
+    }
+
+    #[test]
+    fn la_barra_se_queda_en_la_foto() {
+        let area = Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 500.0));
+        // Ajustada, con franjas a los lados: los bordes son los de la foto.
+        assert_eq!(photo_span(area, 300.0, 600.0, 1.0), (200.0, 800.0));
+        // Ampliada y desplazada: los bordes son los del visor.
+        assert_eq!(photo_span(area, 300.0, 600.0, 4.0), (0.0, 1000.0));
     }
 }

@@ -1,7 +1,9 @@
 //! Hilos de trabajo: miniaturas, vista previa y exportación.
 use degrain::engine::{coarse, prepare, render, tiles, Coarse, Params, Prep};
+use degrain::color::orient;
+use degrain::cull::{self, pair_key, Folder, Report};
 use degrain::export::{export, Format, CANCELLED};
-use degrain::load::{is_raw, is_supported, load, thumb, Photo, Thumb};
+use degrain::load::{is_raw, is_supported, load, preview, reduce, thumb, Photo, Thumb};
 use rayon::prelude::*;
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -30,6 +32,23 @@ pub enum Msg {
     Progress(u64, f32),
     Exported(u64, Result<PathBuf, String>),
     ExportEnd { cancelled: bool },
+    /// Carpeta elegida y carpeta ya abierta para seleccionar.
+    Picked(PathBuf),
+    Folder(Result<Folder, String>),
+    /// Miniatura del grid y el tamaño que se pidió.
+    Cell(u64, usize, Result<(Vec<u8>, usize, usize), String>),
+    Big(u64, bool, Result<Big, String>),
+    Split(Result<Report, String>),
+    Undone(Result<Report, String>),
+}
+
+/// Foto en grande: entera y reducida para verla ajustada a la ventana.
+pub struct Big {
+    pub rgb: Vec<u8>,
+    pub w: usize,
+    pub h: usize,
+    pub small: (Vec<u8>, usize, usize),
+    pub full: (usize, usize),
 }
 
 #[derive(Clone)]
@@ -49,14 +68,14 @@ fn guard<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Err("El archivo está dañado o no se reconoce".into()))
 }
 
-/// Busca fotos en archivos y carpetas. Las carpetas "limpias" son resultados y se saltan.
+/// Busca fotos en archivos y carpetas. Se saltan las "limpias", que son resultados, y las "deskartiak".
 pub fn scan(paths: Vec<PathBuf>, out: Out) {
     fn dir(d: &Path, depth: usize, v: &mut Vec<PathBuf>) {
         let mut e: Vec<PathBuf> = std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).collect();
         e.sort();
         for p in e {
             if p.is_dir() {
-                if depth < 3 && p.file_name().is_some_and(|n| n != "limpias") {
+                if depth < 3 && p.file_name().is_some_and(|n| n != cull::CLEAN && n != cull::BAD) {
                     dir(&p, depth + 1, v);
                 }
             } else if is_supported(&p) && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
@@ -74,10 +93,10 @@ pub fn scan(paths: Vec<PathBuf>, out: Out) {
                 v.push(p);
             }
         }
-        let raws: HashSet<PathBuf> = v.iter().filter(|p| is_raw(p)).map(|p| p.with_extension("")).collect();
+        let raws: HashSet<PathBuf> = v.iter().filter(|p| is_raw(p)).map(|p| pair_key(p)).collect();
         let n = v.len();
         let mut seen = HashSet::new();
-        v.retain(|p| is_raw(p) || !raws.contains(&p.with_extension("")));
+        v.retain(|p| is_raw(p) || !raws.contains(&pair_key(p)));
         let skipped = n - v.len();
         v.retain(|p| seen.insert(p.clone()));
         out.send(Msg::Added(v, skipped));
@@ -112,6 +131,97 @@ impl Thumbs {
         self.0 .0.lock().unwrap().push_back((id, p));
         self.0 .1.notify_one();
     }
+}
+
+pub fn open_folder(root: PathBuf, out: Out) {
+    std::thread::spawn(move || {
+        let root = std::path::absolute(&root).unwrap_or(root);
+        out.send(Msg::Folder(guard(|| cull::open(&root))));
+    });
+}
+
+struct Queue<J> {
+    todo: VecDeque<J>,
+    doing: Vec<J>,
+}
+/// Hilos que atienden una lista de pedidos por orden. Una lista nueva sustituye a la anterior.
+pub struct Pool<J> {
+    q: Arc<(Mutex<Queue<J>>, Condvar)>,
+    last: Vec<J>,
+}
+impl<J: Clone + PartialEq + Send + 'static> Pool<J> {
+    fn new(threads: usize, out: Out, f: impl Fn(&J) -> Msg + Clone + Send + 'static) -> Self {
+        let q = Arc::new((Mutex::new(Queue { todo: VecDeque::<J>::new(), doing: vec![] }), Condvar::new()));
+        for _ in 0..threads {
+            let (q, out, f) = (q.clone(), out.clone(), f.clone());
+            std::thread::spawn(move || loop {
+                let j: J = {
+                    let mut g = q.0.lock().unwrap();
+                    loop {
+                        match g.todo.pop_front() {
+                            Some(j) if g.doing.contains(&j) => {}
+                            Some(j) => {
+                                g.doing.push(j.clone());
+                                break j;
+                            }
+                            None => g = q.1.wait(g).unwrap(),
+                        }
+                    }
+                };
+                out.send(f(&j));
+                q.0.lock().unwrap().doing.retain(|d| *d != j);
+            });
+        }
+        Pool { q, last: vec![] }
+    }
+    pub fn want(&mut self, v: Vec<J>) {
+        if v != self.last {
+            self.q.0.lock().unwrap().todo = v.iter().cloned().collect();
+            self.q.1.notify_all();
+            self.last = v;
+        }
+    }
+}
+
+/// Foto, archivo y lado pedido.
+pub type CellJob = (u64, PathBuf, usize);
+/// Foto, archivo y si hace falta revelar el RAW a tamaño real.
+pub type BigJob = (u64, PathBuf, bool);
+
+pub fn cells(out: Out) -> Pool<CellJob> {
+    let n = (std::thread::available_parallelism().map_or(2, |n| n.get()) / 2).clamp(2, 6);
+    Pool::new(n, out, |(id, path, side): &CellJob| {
+        Msg::Cell(*id, *side, guard(|| preview(path).map(|p| reduce(&p.rgb, p.w, p.h, *side))))
+    })
+}
+
+pub fn bigs(out: Out) -> Pool<BigJob> {
+    Pool::new(1, out, |(id, path, full): &BigJob| Msg::Big(*id, *full, guard(|| big(path, *full))))
+}
+
+fn big(path: &Path, full: bool) -> Result<Big, String> {
+    let (rgb, w, h, full) = if full {
+        let p = load(path)?;
+        let prep = prepare(&p);
+        let ts = tiles(p.w, p.h, TILE);
+        let parts: Vec<_> = ts.par_iter().map(|&t| render(&p, &prep, None, t)).collect();
+        let mut rgb = vec![0u8; p.w * p.h * 3];
+        for (t, d) in ts.iter().zip(&parts) {
+            for (y, r) in d.chunks(t.w).enumerate() {
+                let at = ((t.y + y) * p.w + t.x) * 3;
+                for (o, v) in rgb[at..at + t.w * 3].chunks_exact_mut(3).zip(r) {
+                    (0..3).for_each(|c| o[c] = (v[c] * 255.0 + 0.5) as u8);
+                }
+            }
+        }
+        let (rgb, w, h) = orient(&rgb, p.w, p.h, 3, p.meta.orientation);
+        (rgb, w, h, (w, h))
+    } else {
+        let p = preview(path)?;
+        (p.rgb, p.w, p.h, p.full)
+    };
+    let small = reduce(&rgb, w, h, 1600);
+    Ok(Big { rgb, w, h, small, full })
 }
 
 /// Lo que la ventana necesita ver ahora mismo. Una petición nueva sustituye a la anterior.

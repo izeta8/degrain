@@ -147,6 +147,64 @@ pub fn thumb(path: &Path) -> Result<Thumb, String> {
     Ok(Thumb { rgb, w, h, iso: m.iso })
 }
 
+/// Foto entera para mirarla, sin quitarle el grano.
+pub struct Preview {
+    pub rgb: Vec<u8>,
+    pub w: usize,
+    pub h: usize,
+    /// Tamaño real de la foto. En un RAW la vista de la cámara suele ser más pequeña.
+    pub full: (usize, usize),
+}
+
+/// Lo que la cámara ya dejó revelado: el JPEG, o la vista previa que lleva dentro el RAW.
+pub fn preview(path: &Path) -> Result<Preview, String> {
+    use std::io::Read;
+    let err = |e: std::io::Error| e.to_string();
+    let (j, m) = if is_raw(path) {
+        // Suele estar al principio: no hace falta leer los 25 MB o más del archivo.
+        let mut d = vec![];
+        let mut f = std::fs::File::open(path).map_err(err)?;
+        f.by_ref().take(4 << 20).read_to_end(&mut d).map_err(err)?;
+        if embedded(&d, false).is_none() {
+            f.read_to_end(&mut d).map_err(err)?;
+        }
+        (decode_jpeg(embedded(&d, false).ok_or("El RAW no tiene vista previa")?)?, meta(&d))
+    } else {
+        let d = std::fs::read(path).map_err(err)?;
+        (decode_jpeg(&d)?, exif_segment(&d).map(meta).unwrap_or(Meta { orientation: 1, ..Default::default() }))
+    };
+    let side = |t| find(&m.exif, t).and_then(|e| e.uint(0)).unwrap_or(0) as usize;
+    let mut full = if is_raw(path) { (side(40962).max(j.w), side(40963).max(j.h)) } else { (j.w, j.h) };
+    if m.orientation >= 5 {
+        full = (full.1, full.0);
+    }
+    let (rgb, w, h) = color::orient(&j.rgb, j.w, j.h, 3, m.orientation);
+    Ok(Preview { rgb, w, h, full })
+}
+
+/// Reduce por media hasta que el lado mayor ronde `side` (nunca menos).
+pub fn reduce(rgb: &[u8], w: usize, h: usize, side: usize) -> (Vec<u8>, usize, usize) {
+    let f = (w.max(h) / side).max(1);
+    if f == 1 {
+        return (rgb.to_vec(), w, h);
+    }
+    let (nw, nh) = ((w / f).max(1), (h / f).max(1));
+    let mut o = Vec::with_capacity(nw * nh * 3);
+    for y in 0..nh {
+        for x in 0..nw {
+            let (mut s, mut n) = ([0u32; 3], 0);
+            for yy in y * f..((y + 1) * f).min(h) {
+                for v in rgb[(yy * w + x * f) * 3..(yy * w + ((x + 1) * f).min(w)) * 3].chunks_exact(3) {
+                    (0..3).for_each(|c| s[c] += v[c] as u32);
+                    n += 1;
+                }
+            }
+            o.extend(s.map(|v| (v / n) as u8));
+        }
+    }
+    (o, nw, nh)
+}
+
 fn exif_segment(d: &[u8]) -> Option<&[u8]> {
     let mut p = 2;
     while d.get(p)? == &0xFF {
